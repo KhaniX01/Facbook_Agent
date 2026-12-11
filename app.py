@@ -9,6 +9,7 @@ from groq import Groq
 
 MODEL = "openai/gpt-oss-120b"
 SCOPES = "pages_show_list,pages_read_engagement,pages_manage_posts"
+REQUIRED_PERMS = SCOPES.split(",")
 TIMEOUT = 20
 STATE_TTL = 600
 FB_LIMIT = 63206
@@ -38,7 +39,7 @@ def cfg(name, default=None):
 
 
 def graph(path=""):
-    return f"https://graph.facebook.com/{cfg('META_GRAPH_API_VERSION', 'v21.0')}/{path}"
+    return f"https://graph.facebook.com/{cfg('META_GRAPH_API_VERSION', 'v25.0')}/{path}"
 
 
 def missing_config():
@@ -72,7 +73,9 @@ def redirect_uri_ok():
 def login_url():
     q = {"client_id": cfg("META_APP_ID"), "redirect_uri": cfg("META_REDIRECT_URI"),
          "state": make_state(), "scope": SCOPES, "response_type": "code"}
-    return f"https://www.facebook.com/{cfg('META_GRAPH_API_VERSION', 'v21.0')}/dialog/oauth?{urlencode(q)}"
+    if st.session_state.get("rerequest"):
+        q["auth_type"] = "rerequest"  # re-ask permissions the user previously declined
+    return f"https://www.facebook.com/{cfg('META_GRAPH_API_VERSION', 'v25.0')}/dialog/oauth?{urlencode(q)}"
 
 
 def explain_error(resp=None, exc=None):
@@ -105,6 +108,24 @@ def needs_reconnect(resp):
         return False
 
 
+def proof(token):
+    """appsecret_proof: required when 'Require App Secret Proof' is on (recommended for live apps)."""
+    return hmac.new(cfg("META_APP_SECRET").encode(), token.encode(), hashlib.sha256).hexdigest()
+
+
+def missing_permissions(user_token):
+    """Users can untick permissions in Facebook's dialog; verify what was really granted."""
+    try:
+        r = requests.get(graph("me/permissions"), timeout=TIMEOUT, params={"appsecret_proof": proof(user_token)},
+                         headers={"Authorization": f"Bearer {user_token}"})
+        if not r.ok:
+            return []
+        granted = {d.get("permission") for d in r.json().get("data", []) if d.get("status") == "granted"}
+        return [p for p in REQUIRED_PERMS if p not in granted]
+    except (requests.RequestException, ValueError):
+        return []
+
+
 def handle_callback():
     qp = st.query_params
     if "error" in qp:
@@ -126,18 +147,33 @@ def handle_callback():
             st.session_state.fb_error = explain_error(resp=r)
             return
         user_token = r.json()["access_token"]
-        pages, url, params = [], graph("me/accounts"), {"fields": "id,name,access_token", "limit": 100}
+        # Long-lived user token => Page tokens that do not expire (short-lived ones die in ~1-2 hours).
+        ll = requests.get(graph("oauth/access_token"), timeout=TIMEOUT, params={
+            "grant_type": "fb_exchange_token", "client_id": cfg("META_APP_ID"),
+            "client_secret": cfg("META_APP_SECRET"), "fb_exchange_token": user_token})
+        if ll.ok and ll.json().get("access_token"):
+            user_token = ll.json()["access_token"]
+        missing = missing_permissions(user_token)
+        if missing:
+            st.session_state.rerequest = True
+            st.session_state.fb_error = ("Facebook did not grant all required permissions (missing: "
+                                         + ", ".join(missing) + "). Click Connect Facebook again and keep every permission enabled.")
+            return
+        st.session_state.rerequest = False
+        pages, url = [], graph("me/accounts")
+        params = {"fields": "id,name,access_token,tasks", "limit": 100, "appsecret_proof": proof(user_token)}
         while url:
             p = requests.get(url, params=params, headers={"Authorization": f"Bearer {user_token}"}, timeout=TIMEOUT)
             if not p.ok:
                 st.session_state.fb_error = explain_error(resp=p)
                 return
             body = p.json()
-            pages += [x for x in body.get("data", []) if x.get("access_token")]
+            pages += [x for x in body.get("data", []) if x.get("access_token") and "CREATE_CONTENT" in x.get("tasks", ["CREATE_CONTENT"])]
             url, params = body.get("paging", {}).get("next"), None
         if not pages:
-            st.session_state.fb_error = ("Connected, but no Pages were returned. Make sure you selected a Page "
-                                         "during authorization and that you can manage it.")
+            st.session_state.fb_error = ("Connected, but no Pages you can publish to were returned. Select a Page during "
+                                         "authorization and make sure you have Content-creation access on it. Pages owned by a "
+                                         "Business Portfolio may also require the business_management permission.")
             return
         st.session_state.pages = {p["id"]: {"name": p["name"], "token": p["access_token"]} for p in pages}
         st.session_state.page_id = pages[0]["id"]
@@ -192,7 +228,7 @@ def publish_to_facebook(page_id, page_token, message):
     if len(message) > FB_LIMIT:
         return None, f"The post exceeds Facebook's {FB_LIMIT:,} character limit."
     try:
-        r = requests.post(graph(f"{page_id}/feed"), data={"message": message, "access_token": page_token}, timeout=TIMEOUT)
+        r = requests.post(graph(f"{page_id}/feed"), data={"message": message, "access_token": page_token, "appsecret_proof": proof(page_token)}, timeout=TIMEOUT)
     except requests.RequestException as e:
         return None, explain_error(exc=e)
     if not r.ok:
@@ -204,7 +240,7 @@ def publish_to_facebook(page_id, page_token, message):
         return None, "Meta responded without a post ID, so publication could not be confirmed."
     link = f"https://www.facebook.com/{post_id}"
     try:
-        p = requests.get(graph(post_id), params={"fields": "permalink_url"},
+        p = requests.get(graph(post_id), params={"fields": "permalink_url", "appsecret_proof": proof(page_token)},
                          headers={"Authorization": f"Bearer {page_token}"}, timeout=TIMEOUT)
         if p.ok and p.json().get("permalink_url"):
             link = p.json()["permalink_url"]
