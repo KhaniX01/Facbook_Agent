@@ -39,7 +39,7 @@ def cfg(name, default=None):
 
 
 def graph(path=""):
-    return f"https://graph.facebook.com/{cfg('META_GRAPH_API_VERSION', 'v25.0')}/{path}"
+    return f"https://graph.facebook.com/{cfg('META_GRAPH_API_VERSION', 'v26.0')}/{path}"
 
 
 def missing_config():
@@ -75,7 +75,7 @@ def login_url():
          "state": make_state(), "scope": SCOPES, "response_type": "code"}
     if st.session_state.get("rerequest"):
         q["auth_type"] = "rerequest"  # re-ask permissions the user previously declined
-    return f"https://www.facebook.com/{cfg('META_GRAPH_API_VERSION', 'v25.0')}/dialog/oauth?{urlencode(q)}"
+    return f"https://www.facebook.com/{cfg('META_GRAPH_API_VERSION', 'v26.0')}/dialog/oauth?{urlencode(q)}"
 
 
 def explain_error(resp=None, exc=None):
