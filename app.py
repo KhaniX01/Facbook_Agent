@@ -7,9 +7,20 @@ import requests
 import streamlit as st
 from groq import Groq
 
+import shutil
+import tempfile
+import video_agent as va
+
 MODEL = "openai/gpt-oss-120b"
-SCOPES = "pages_show_list,pages_read_engagement,pages_manage_posts"
-REQUIRED_PERMS = SCOPES.split(",")
+SCOPES_BASE = "pages_show_list,pages_read_engagement,pages_manage_posts"
+VIDEO_TYPES = ["mp4", "mov", "avi", "mkv", "webm", "m4v", "wmv", "flv", "mpg", "mpeg", "3gp"]
+MAX_VIDEO_MB = 1024
+
+
+def scopes():
+    """Base scopes plus optional META_EXTRA_SCOPES (e.g. publish_video if Meta requires it for your app)."""
+    extra = [x.strip() for x in (cfg("META_EXTRA_SCOPES") or "").split(",") if x.strip()]
+    return ",".join(dict.fromkeys(SCOPES_BASE.split(",") + extra))
 TIMEOUT = 20
 STATE_TTL = 600
 FB_LIMIT = 63206
@@ -72,7 +83,7 @@ def redirect_uri_ok():
 
 def login_url():
     q = {"client_id": cfg("META_APP_ID"), "redirect_uri": cfg("META_REDIRECT_URI"),
-         "state": make_state(), "scope": SCOPES, "response_type": "code"}
+         "state": make_state(), "scope": scopes(), "response_type": "code"}
     if st.session_state.get("rerequest"):
         q["auth_type"] = "rerequest"  # re-ask permissions the user previously declined
     return f"https://www.facebook.com/{cfg('META_GRAPH_API_VERSION', 'v26.0')}/dialog/oauth?{urlencode(q)}"
@@ -121,7 +132,7 @@ def missing_permissions(user_token):
         if not r.ok:
             return []
         granted = {d.get("permission") for d in r.json().get("data", []) if d.get("status") == "granted"}
-        return [p for p in REQUIRED_PERMS if p not in granted]
+        return [p for p in scopes().split(",") if p not in granted]
     except (requests.RequestException, ValueError):
         return []
 
@@ -177,6 +188,7 @@ def handle_callback():
             return
         st.session_state.pages = {p["id"]: {"name": p["name"], "token": p["access_token"]} for p in pages}
         st.session_state.page_id = pages[0]["id"]
+        st.session_state.user_token = user_token
         st.session_state.fb_error = None
     except requests.RequestException as e:
         st.session_state.fb_error = explain_error(exc=e)
@@ -185,7 +197,8 @@ def handle_callback():
 
 
 def disconnect():
-    for k in ("pages", "page_id", "published"):
+    _drop_video()
+    for k in ("pages", "page_id", "published", "user_token"):
         st.session_state.pop(k, None)
 
 
@@ -294,6 +307,194 @@ def on_clear():
     st.session_state.published = None
 
 
+
+def _db():
+    return cfg("HISTORY_DB_PATH", "history.db")
+
+
+def _drop_video():
+    v = st.session_state.get("vid")
+    if v:
+        try:
+            os.remove(v["path"])
+        except OSError:
+            pass
+    for k in ("vid", "analysis", "vdone", "vresult"):
+        st.session_state.pop(k, None)
+
+
+def _replace_video():
+    _drop_video()
+    st.session_state.vup_n = st.session_state.get("vup_n", 0) + 1
+
+
+def _fill_seo(seo):
+    st.session_state.update(vt_ai=seo["title"], vt_desc=seo["description"], vt_tags=" ".join(seo["hashtags"]),
+                            vt_kw=", ".join(seo["keywords"]), vt_cta=seo["cta"])
+
+
+def video_section(pages):
+    st.subheader("Facebook Video Publisher")
+    if not pages:
+        st.info("Connect a Facebook Page above to publish videos.")
+        return
+    page_id = st.session_state.page_id
+    page = pages[page_id]
+    up = st.file_uploader("Drag and drop a video here, or browse your computer", type=VIDEO_TYPES,
+                          key=f"vup{st.session_state.get('vup_n', 0)}")
+    vid = st.session_state.get("vid")
+    if up is None:
+        if vid:
+            _drop_video()
+        vid = None
+    elif not vid or vid["id"] != up.file_id:
+        _drop_video()
+        if up.size > MAX_VIDEO_MB * 1024 * 1024:
+            st.error(f"File is larger than {MAX_VIDEO_MB} MB.")
+            return
+        fd, path = tempfile.mkstemp(suffix=os.path.splitext(up.name)[1].lower(), prefix="fbvid_")
+        with os.fdopen(fd, "wb") as f:
+            shutil.copyfileobj(up, f)
+        st.session_state.vid = {"id": up.file_id, "name": up.name, "path": path, "size": up.size,
+                                "duration": va.probe_duration(path), "fp": va.fingerprint(path)}
+        vid = st.session_state.vid
+    if not vid:
+        st.caption("Upload a video to begin. Nothing is sent to Facebook until you click Publish.")
+        return
+
+    c1, c2 = st.columns([2, 3])
+    with c1:
+        st.video(vid["path"])
+    with c2:
+        d = vid["duration"]
+        st.markdown(f"**File:** {html.escape(vid['name'])}  \n**Size:** {vid['size'] / 1048576:.1f} MB  \n"
+                    f"**Duration:** {f'{int(d // 60)}:{int(d % 60):02d}' if d else 'unknown'}")
+        if d is None:
+            st.warning("Could not read this file's details. It may be unsupported; Meta may reject it.")
+        st.button("Remove / replace video", on_click=_replace_video)
+        st.text_input("Enter Your Original Video Title", key="vtitle")
+    title = st.session_state.get("vtitle", "").strip()
+    gkey = cfg("GROQ_API_KEY")
+
+    if st.button("Analyze & Generate SEO", type="primary", use_container_width=True):
+        if not title:
+            st.warning("Please enter your original video title first.")
+        else:
+            with st.status("Analyzing video...", expanded=True) as s:
+                st.write("Extracting frames and audio, then analyzing...")
+                an = va.analyze_video(vid["path"], vid["duration"], gkey,
+                                      cfg("GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct"),
+                                      cfg("GROQ_STT_MODEL", "whisper-large-v3-turbo"))
+                st.session_state.analysis = an
+                st.write("Generating SEO metadata...")
+                try:
+                    _fill_seo(va.generate_facebook_video_seo(title, an, gkey))
+                    s.update(label="Analysis complete", state="complete")
+                except Exception as e:
+                    s.update(label="SEO generation failed", state="error")
+                    st.error(f"SEO generation failed ({type(e).__name__}). Try again.")
+    an = st.session_state.get("analysis")
+    if an:
+        for line in an["status"]:
+            st.caption(line)
+    if "vt_ai" not in st.session_state:
+        return
+
+    st.markdown("#### Review & edit metadata")
+    st.text_input("Original title", value=title, disabled=True)
+    st.text_input("AI-optimized title", key="vt_ai")
+    st.text_area("Description", key="vt_desc", height=180)
+    k1, k2 = st.columns(2)
+    k1.text_input("Hashtags (added to the description)", key="vt_tags")
+    k2.text_input("Keywords (internal guidance only, not sent to Facebook)", key="vt_kw")
+    st.text_input("Call to action", key="vt_cta")
+    final = va.compose_description(st.session_state.vt_desc, st.session_state.vt_cta, st.session_state.vt_tags)
+
+    thumb, frames = None, (an or {}).get("frames", [])
+    opts = ["Let Facebook choose"] + [f"Frame {i + 1}" for i in range(len(frames))] + ["Upload custom image"]
+    choice = st.radio("Thumbnail", opts, horizontal=True)
+    if frames:
+        for col, fr, i in zip(st.columns(len(frames)), frames, range(len(frames))):
+            col.image(fr, caption=f"Frame {i + 1}")
+    if choice.startswith("Frame"):
+        thumb = frames[int(choice.split()[1]) - 1]
+    elif choice == "Upload custom image":
+        u = st.file_uploader("Custom thumbnail (JPG/PNG)", type=["jpg", "jpeg", "png"], key="vthumbup")
+        if u:
+            thumb = u.getvalue()
+            st.image(thumb, width=240)
+
+    b1, b2, b3, b4 = st.columns(4)
+    if b1.button("Generate SEO Again", use_container_width=True, disabled=not (title and an)):
+        try:
+            with st.spinner("Regenerating..."):
+                _fill_seo(va.generate_facebook_video_seo(title, an, gkey))
+            st.rerun()
+        except Exception as e:
+            st.error(f"SEO generation failed ({type(e).__name__}).")
+    with b2.popover("Copy Description", use_container_width=True):
+        st.code(final or " ", language=None)
+    with b3.popover("Copy Hashtags", use_container_width=True):
+        st.code(st.session_state.vt_tags or " ", language=None)
+    with b4.popover("Preview Video", use_container_width=True):
+        st.video(vid["path"])
+    st.text_area("Final description sent to Facebook", value=final, height=150, disabled=True)
+
+    ftitle = st.session_state.vt_ai.strip() or title
+    dup = va.find_duplicate(_db(), vid["fp"], page_id)
+    ok = True
+    if dup:
+        st.warning(f"This video was already sent to this Page on {dup}.")
+        ok = st.checkbox("Publish it again anyway")
+    if st.button("Publish Video to Facebook", type="primary", use_container_width=True,
+                 disabled=bool(st.session_state.get("vdone")) or not ok or not ftitle):
+        bar = st.progress(0.0, text="Uploading video to Meta...")
+        res, err = va.publish_facebook_video(
+            path=vid["path"], title=ftitle, description=final, page_id=page_id, page_token=page["token"],
+            user_token=st.session_state.get("user_token"), app_id=cfg("META_APP_ID"), thumb=thumb, graph=graph,
+            proof=proof, explain=explain_error,
+            on_progress=lambda f: bar.progress(min(f, 1.0), text=f"Uploading to Meta... {int(f * 100)}%"))
+        bar.empty()
+        base = dict(title=ftitle, page_name=page["name"], page_id=page_id, fingerprint=vid["fp"],
+                    published_at=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"))
+        if err:
+            st.error(err)
+            st.caption("If this is a permission error: set META_EXTRA_SCOPES to publish_video, reconnect, and note that publishing for "
+                       "people without an app role needs Advanced Access via Meta App Review.")
+            va.save_history(_db(), video_id="", url="", status="Failed", **base)
+            if "code 190" in err:
+                disconnect()
+        else:
+            res.update(title=ftitle, page=page["name"])
+            st.session_state.vresult, st.session_state.vdone = res, True
+            va.save_history(_db(), video_id=res["video_id"], url=res["url"], status=res["status"], **base)
+    r = st.session_state.get("vresult")
+    if r:
+        if r["status"] == "Published":
+            st.success("Video published successfully!")
+        else:
+            st.info("Facebook accepted the video and is still processing it. It goes live automatically when processing finishes.")
+        if r.get("note"):
+            st.warning(r["note"])
+        st.markdown(f"**Title:** {html.escape(r['title'])}  \n**Page:** {html.escape(r['page'])}  \n**Video ID:** `{r['video_id']}`  \n"
+                    f"**Status:** {r['status']}  \n**Time:** {r['time']}")
+        st.link_button("View Published Video", r["url"])
+
+
+def history_section(pages):
+    st.subheader("Publishing History")
+    if not pages:
+        st.info("Connect a Facebook Page to see its video publishing history.")
+        return
+    rows = va.load_history(_db(), list(pages))
+    if rows:
+        st.dataframe(rows, use_container_width=True, hide_index=True,
+                     column_config={"URL": st.column_config.LinkColumn("URL")})
+    else:
+        st.caption("No videos published yet.")
+    st.caption("History is stored in a local SQLite file (no tokens). On Streamlit Community Cloud this file resets when the app restarts.")
+
+
 def main():
     st.set_page_config(page_title="Facebook Post Agent", page_icon="📘", layout="wide")
     st.markdown(CSS, unsafe_allow_html=True)
@@ -334,6 +535,16 @@ def main():
 
     st.divider()
 
+    tab_text, tab_video, tab_hist = st.tabs(["📝 Text Post", "🎬 Video Publisher", "🗂️ History"])
+    with tab_video:
+        video_section(pages)
+    with tab_hist:
+        history_section(pages)
+    with tab_text:
+        text_post_section(pages)
+
+
+def text_post_section(pages):
     # --- generation ---
     g1, g2 = st.columns([3, 1])
     g1.text_input("Enter your post topic", key="topic", placeholder="e.g. 5 habits that make remote teams more productive")
