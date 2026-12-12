@@ -165,18 +165,19 @@ class _Prog:
         self.f.close()
 
 
-def publish_facebook_video(*, path, title, description, page_id, page_token, user_token, app_id, thumb,
+def _publish(*, path, title, description, page_id, page_token, user_token, app_id, thumb,
                            graph, proof, explain, on_progress):
     """Resumable Upload API -> POST /{page-id}/videos. Returns (result, error). The final publish POST is never retried."""
     bearer = {"Authorization": f"Bearer {page_token}"}
+    E = lambda stage, **kw: f"[{stage}] " + explain(**kw)
     try:  # token validation
         v = requests.get(graph(page_id), params={"fields": "id,name", "appsecret_proof": proof(page_token)}, headers=bearer, timeout=20)
     except requests.RequestException as e:
-        return None, explain(exc=e)
+        return None, E("1/4 token check", exc=e)
     if not v.ok:
-        return None, explain(resp=v)
+        return None, E("1/4 token check", resp=v)
 
-    size, ftype = os.path.getsize(path), mimetypes.guess_type(path)[0] or "video/mp4"
+    size, ftype = os.path.getsize(path), "video/mp4"
     session = tok = last_resp = last_exc = None
     for t in [x for x in (user_token, page_token) if x]:  # docs specify a user token; fall back to the Page token
         for _ in range(2):
@@ -196,7 +197,7 @@ def publish_facebook_video(*, path, title, description, page_id, page_token, use
         if session:
             break
     if not session:
-        return None, explain(resp=last_resp) if last_resp is not None else explain(exc=last_exc)
+        return None, (E("2/4 start upload session", resp=last_resp) if last_resp is not None else E("2/4 start upload session", exc=last_exc))
 
     hdr = lambda off: {"Authorization": f"OAuth {tok}", "file_offset": str(off)}
     handle, offset = None, 0
@@ -207,7 +208,7 @@ def publish_facebook_video(*, path, title, description, page_id, page_token, use
         except requests.RequestException as e:
             body.close()
             if attempt == 3:
-                return None, explain(exc=e)
+                return None, E("3/4 file transfer", exc=e)
             time.sleep(3 * (attempt + 1))
             try:
                 q = requests.get(graph(session), headers=hdr(0), params={"appsecret_proof": proof(tok)}, timeout=30)
@@ -217,21 +218,21 @@ def publish_facebook_video(*, path, title, description, page_id, page_token, use
             continue
         body.close()
         if not r.ok:
-            return None, explain(resp=r)
+            return None, E("3/4 file transfer", resp=r)
         handle = r.json().get("h")
         break
     if not handle:
         return None, "Upload to Meta did not return a file handle, so nothing was published."
 
     try:  # final publish: not retried, to avoid duplicate videos
-        r = requests.post(graph(f"{page_id}/videos"), timeout=120, data={
+        r = requests.post(graph(f"{page_id}/videos").replace("https://graph.facebook.com", "https://graph-video.facebook.com", 1), timeout=120, data={
             "access_token": page_token, "appsecret_proof": proof(page_token), "title": title[:255],
             "description": description, "fbuploader_video_file_chunk": handle, "published": "true"})
     except requests.RequestException:
         return None, ("Network error while finishing the publish request. The video may or may not have been published: "
                       "check your Page's video library before trying again.")
     if not r.ok:
-        return None, explain(resp=r)
+        return None, E("4/4 publish video", resp=r)
     video_id = r.json().get("id")
     if not video_id:
         return None, "Meta did not return a video ID, so publication could not be confirmed."
@@ -267,6 +268,31 @@ def publish_facebook_video(*, path, title, description, page_id, page_token, use
         time.sleep(3)
     return {"video_id": video_id, "url": link, "status": status, "note": note,
             "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")}, None
+
+
+def _to_mp4(path):
+    out = path.rsplit(".", 1)[0] + "_fb.mp4"
+    try:
+        r = subprocess.run([_ffmpeg(), "-y", "-i", path, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out], capture_output=True, timeout=3600)
+    except Exception:
+        return None
+    return out if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 1000 else None
+
+
+def publish_facebook_video(**kw):
+    """Meta's Resumable Upload API accepts MP4 only, so other formats (or reencode=True) are converted to H.264/AAC MP4 first."""
+    reencode, path, tmp = kw.pop("reencode", False), kw["path"], None
+    try:
+        if reencode or not path.lower().endswith(".mp4"):
+            tmp = _to_mp4(path)
+            if not tmp:
+                return None, "[0/4 convert] Could not convert the video to MP4. Try a different file or export it as MP4 (H.264/AAC)."
+            kw["path"] = tmp
+        return _publish(**kw)
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.remove(tmp)
 
 
 # ---------- history (SQLite, no tokens stored) ----------
