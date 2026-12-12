@@ -441,6 +441,7 @@ def video_section(pages):
     st.text_area("Final description sent to Facebook", value=final, height=150, disabled=True)
 
     ftitle = st.session_state.vt_ai.strip() or title
+    reenc = st.checkbox("Convert to Facebook-safe MP4 (H.264/AAC) before upload: slower, but fixes most upload errors", value=False)
     dup = va.find_duplicate(_db(), vid["fp"], page_id)
     ok = True
     if dup:
@@ -451,7 +452,7 @@ def video_section(pages):
         bar = st.progress(0.0, text="Uploading video to Meta...")
         res, err = va.publish_facebook_video(
             path=vid["path"], title=ftitle, description=final, page_id=page_id, page_token=page["token"],
-            user_token=st.session_state.get("user_token"), app_id=cfg("META_APP_ID"), thumb=thumb, graph=graph,
+            user_token=st.session_state.get("user_token"), app_id=cfg("META_APP_ID"), thumb=thumb, reencode=reenc, graph=graph,
             proof=proof, explain=explain_error,
             on_progress=lambda f: bar.progress(min(f, 1.0), text=f"Uploading to Meta... {int(f * 100)}%"))
         bar.empty()
@@ -459,8 +460,11 @@ def video_section(pages):
                     published_at=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"))
         if err:
             st.error(err)
-            st.caption("If this is a permission error: set META_EXTRA_SCOPES to publish_video, reconnect, and note that publishing for "
-                       "people without an app role needs Advanced Access via Meta App Review.")
+            if "code 6000" in err or "[0/4" in err:
+                st.caption("Meta could not process the video file. Tick the 'Convert to Facebook-safe MP4' box above and publish again.")
+            else:
+                st.caption("If this is a permission error: set META_EXTRA_SCOPES to publish_video, reconnect, and note that publishing for "
+                           "people without an app role needs Advanced Access via Meta App Review.")
             va.save_history(_db(), video_id="", url="", status="Failed", **base)
             if "code 190" in err:
                 disconnect()
