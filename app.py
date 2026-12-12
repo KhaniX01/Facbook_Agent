@@ -11,7 +11,7 @@ from groq import Groq
 import shutil
 import tempfile
 
-APP_VERSION = "single-file-2026-12-12"
+APP_VERSION = "chunked-upload-2026-12-12"
 MODEL = "openai/gpt-oss-120b"
 SCOPES_BASE = "pages_show_list,pages_read_engagement,pages_manage_posts"
 VIDEO_TYPES = ["mp4", "mov", "avi", "mkv", "webm", "m4v", "wmv", "flv", "mpg", "mpeg", "3gp"]
@@ -424,9 +424,8 @@ class _Prog:
         self.f.close()
 
 
-def _publish(*, path, title, description, page_id, page_token, user_token, app_id, thumb,
-                           graph, proof, explain, on_progress):
-    """Resumable Upload API -> POST /{page-id}/videos. Returns (result, error). The final publish POST is never retried."""
+def _publish(*, path, title, description, page_id, page_token, thumb, graph, proof, explain, on_progress, **_unused):
+    """Chunked upload on /{page-id}/videos (start, transfer, finish). Returns (result, error). The finish call is never retried."""
     bearer = {"Authorization": f"Bearer {page_token}"}
     E = lambda stage, **kw: f"[{stage}] " + explain(**kw)
     try:  # token validation
@@ -436,65 +435,58 @@ def _publish(*, path, title, description, page_id, page_token, user_token, app_i
     if not v.ok:
         return None, E("1/4 token check", resp=v)
 
-    size, ftype = os.path.getsize(path), "video/mp4"
-    session = tok = last_resp = last_exc = None
-    for t in [x for x in (user_token, page_token) if x]:  # docs specify a user token; fall back to the Page token
-        for _ in range(2):
-            try:
-                r = requests.post(graph(f"{app_id}/uploads"), timeout=30, params={
-                    "file_name": os.path.basename(path), "file_length": size, "file_type": ftype,
-                    "access_token": t, "appsecret_proof": proof(t)})
-            except requests.RequestException as e:
-                last_exc = e
-                time.sleep(2)
-                continue
-            if r.ok and r.json().get("id"):
-                session, tok = r.json()["id"], t
-            else:
-                last_resp = r
-            break
-        if session:
-            break
-    if not session:
-        return None, (E("2/4 start upload session", resp=last_resp) if last_resp is not None else E("2/4 start upload session", exc=last_exc))
+    size = os.path.getsize(path)
+    vurl = graph(f"{page_id}/videos").replace("https://graph.facebook.com", "https://graph-video.facebook.com", 1)
+    base = {"access_token": page_token, "appsecret_proof": proof(page_token)}
+    try:  # phase 1: start an upload session
+        r = requests.post(vurl, data={**base, "upload_phase": "start", "file_size": size}, timeout=60)
+    except requests.RequestException as e:
+        return None, E("2/4 start upload session", exc=e)
+    if not r.ok:
+        return None, E("2/4 start upload session", resp=r)
+    try:
+        j = r.json()
+        sid, video_id, start, end = j["upload_session_id"], j["video_id"], int(j["start_offset"]), int(j["end_offset"])
+    except (KeyError, ValueError, TypeError):
+        return None, "[2/4 start upload session] Meta did not return a valid upload session."
 
-    hdr = lambda off: {"Authorization": f"OAuth {tok}", "file_offset": str(off)}
-    handle, offset = None, 0
-    for attempt in range(4):  # resumable: after a network failure, ask Meta for the offset and continue
-        body = _Prog(path, offset, on_progress)
-        try:
-            r = requests.post(graph(session), headers=hdr(offset), params={"appsecret_proof": proof(tok)}, data=body, timeout=(15, 1800))
-        except requests.RequestException as e:
-            body.close()
-            if attempt == 3:
-                return None, E("3/4 file transfer", exc=e)
-            time.sleep(3 * (attempt + 1))
+    with open(path, "rb") as f:  # phase 2: send the chunks Meta asks for, until start_offset == end_offset
+        while start < end:
+            f.seek(start)
+            chunk = f.read(end - start)
+            for attempt in range(3):  # re-sending the same chunk is safe
+                try:
+                    r = requests.post(vurl, timeout=(15, 600), data={**base, "upload_phase": "transfer", "upload_session_id": sid,
+                                      "start_offset": str(start)}, files={"video_file_chunk": ("chunk", chunk, "application/octet-stream")})
+                except requests.RequestException as e:
+                    if attempt == 2:
+                        return None, E("3/4 file transfer", exc=e)
+                    time.sleep(3 * (attempt + 1))
+                    continue
+                break
+            if not r.ok:
+                return None, E("3/4 file transfer", resp=r)
             try:
-                q = requests.get(graph(session), headers=hdr(0), params={"appsecret_proof": proof(tok)}, timeout=30)
-                offset = int(q.json().get("file_offset", offset)) if q.ok else offset
-            except (requests.RequestException, ValueError):
-                pass
-            continue
-        body.close()
-        if not r.ok:
-            return None, E("3/4 file transfer", resp=r)
-        handle = r.json().get("h")
-        break
-    if not handle:
-        return None, "Upload to Meta did not return a file handle, so nothing was published."
+                j = r.json()
+                start, end = int(j["start_offset"]), int(j["end_offset"])
+            except (KeyError, ValueError, TypeError):
+                return None, "[3/4 file transfer] Unexpected response from Meta while uploading."
+            on_progress(min(start / size, 1.0))
 
-    try:  # final publish: not retried, to avoid duplicate videos
-        r = requests.post(graph(f"{page_id}/videos").replace("https://graph.facebook.com", "https://graph-video.facebook.com", 1), timeout=120, data={
-            "access_token": page_token, "appsecret_proof": proof(page_token), "title": title[:255],
-            "description": description, "fbuploader_video_file_chunk": handle, "published": "true"})
+    try:  # phase 3: finish and publish. Never retried, to avoid duplicate videos.
+        r = requests.post(vurl, timeout=180, data={**base, "upload_phase": "finish", "upload_session_id": sid,
+                          "title": title[:255], "description": description})
     except requests.RequestException:
         return None, ("Network error while finishing the publish request. The video may or may not have been published: "
                       "check your Page's video library before trying again.")
     if not r.ok:
         return None, E("4/4 publish video", resp=r)
-    video_id = r.json().get("id")
-    if not video_id:
-        return None, "Meta did not return a video ID, so publication could not be confirmed."
+    try:
+        confirmed = bool(r.json().get("success"))
+    except ValueError:
+        confirmed = False
+    if not confirmed:
+        return None, "[4/4 publish video] Meta did not confirm the publish, so the video is not reported as published."
 
     note = None
     if thumb:
